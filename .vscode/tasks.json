@@ -1,0 +1,33 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"type": "cppbuild",
+			"label": "C/C++: aarch64-linux-gnu-gcc build active file",
+			"command": "/usr/bin/aarch64-linux-gnu-gcc",
+			"args": [
+				"-fdiagnostics-color=always",
+				"-g",
+				"${file}",
+				"-o",
+				"${fileDirname}/${fileBasenameNoExtension}"
+			],
+			"options": {
+				"cwd": "${fileDirname}"
+			},
+			"problemMatcher": [
+				"$gcc"
+			],
+			"group": "build",
+			"detail": "compiler: /usr/bin/aarch64-linux-gnu-gcc"
+		},
+		{
+			"type": "PlatformIO",
+			"task": "Pre-Debug (genericSTM32F405RG)",
+			"problemMatcher": [
+				"$platformio"
+			],
+			"label": "PlatformIO: Pre-Debug (genericSTM32F405RG)"
+		}
+	]
+}
