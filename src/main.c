@@ -9,7 +9,7 @@
 char tmpStr[16];
 extern uint16_t raw_adc[1];
 
-extern uint16_t mech_angle_ti;
+extern uint32_t mech_angle_ti;
 extern uint16_t electrical_angle;
 extern int32_t Vq;
 extern int32_t bldc_rpm; 
@@ -32,7 +32,37 @@ extern int32_t VqR;
 
 extern uint8_t tx_buffer[5];
 extern uint8_t rx_buffer[5];
+extern SPI_HandleTypeDef hspi1;
 
+uint32_t MT6835_ReadRaw(void)
+{
+    uint8_t tx[6] = {
+        0xA0, 0x03, 0x00,
+        0x00, 0x00, 0x00
+    };
+
+    uint8_t rx[6] = {0};
+
+    // Начинаем транзакцию
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_RESET);
+
+    HAL_StatusTypeDef result =
+        HAL_SPI_TransmitReceive(&hspi1, tx, rx, 6, 10);
+
+    // Завершаем транзакцию
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
+
+    if (result != HAL_OK)
+        return 0xFFFFFFFF;
+
+    // Собираем 21-битный угол
+    uint32_t angle =
+        ((uint32_t)rx[2] << 13) |
+        ((uint32_t)rx[3] << 5)  |
+        ((uint32_t)rx[4] >> 3);
+
+    return angle;
+}
 int main(void) {
 setup();
 //    ssd1306_UpdateScreen();   // Включаем драйвер MS8313 (PA12 = nRESET/nSLEEP, PA15 = EN)    
@@ -43,7 +73,7 @@ setup();
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
     HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3); 
     ssd1306_Fill(Black);
-Vq=100;
+Vq=-100;
 ssd1306_SetCursor(10, 26);
     itoa_fast(Vq, tmpStr);
     ssd1306_WriteString(tmpStr, Font_16x26, White);
@@ -55,7 +85,7 @@ ssd1306_UpdateScreen();
      SPI1->CR1 |= SPI_CR1_SPE;
      SPI1->CR2 |= (SPI_CR2_RXDMAEN | SPI_CR2_TXDMAEN);
    //  HAL_TIM_Base_Start_IT(&htim1); // FOC прерывания
-//     foc_run_IRQ();
+   // foc_run_IRQ();
 
 
     //HAL_TIM_Base_Start_IT(&htim4); // Расчет скорости и ПИ (1 кГц) 
@@ -68,10 +98,11 @@ for (int i =0; i<=7; i++){
 }
 ssd1306_UpdateScreen();
 HAL_Delay(50); */
-//Vq=100;
-  //      foc_update_phase();
-  foc_set_duty(300, 0, 0);
-  HAL_Delay(300);
+//Vq=-300;
+     //   foc_update_phase();
+  /*
+   foc_set_duty(300, 0, 0);
+  HAL_Delay(900);
       RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_DMA2EN;
 GPIOA->BSRR = GPIO_BSRR_BR4; // CSN = 0
 __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); 
@@ -115,19 +146,39 @@ __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
     // Если в tx_buffer[0] = 0x83 (чтение угла), проверьте по даташиту, где именно данные.
     // Обычно: rx_buffer[0] и rx_buffer[1] — это данные угла, rx_buffer[2] — статус/CRC.
     // Если у вас сдвинуто, поменяйте индексы на rx_buffer[0] и rx_buffer[1].
-    mech_angle_ti = ((uint32_t)rx_buffer[2] << 8)  | 
-                     (rx_buffer[3]);
+    mech_angle_ti =         ((uint32_t)rx_buffer[2] << 13) |
+        ((uint32_t)rx_buffer[3] << 5)  |
+        ((uint32_t)rx_buffer[4] >> 3);
                            HAL_Delay(50); // Спокойная пауза между замерами для отладки экрана
-    ssd1306_Fill(Black);
+   mech_angle_ti = mech_angle_ti>>5;
+                           ssd1306_Fill(Black);
     ssd1306_SetCursor(1,20);
     itoa_fast(mech_angle_ti, tmpStr);
     ssd1306_WriteString(tmpStr, Font_11x18, White);
     ssd1306_UpdateScreen();
     foc_release_motor();
-// HAL_Delay(15000);
+ HAL_Delay(15000);
 
+*/
 
+    uint32_t angle = MT6835_ReadRaw();
 
+    ssd1306_Fill(Black);
+    ssd1306_SetCursor(0, 20);
+
+    if (angle == 0xFFFFFFFF)
+    {
+        ssd1306_WriteString("SPI ERROR", Font_11x18, White);
+    }
+    else
+    {
+        itoa_fast(angle, tmpStr);
+        ssd1306_WriteString(tmpStr, Font_11x18, White);
+    }
+
+    ssd1306_UpdateScreen();
+
+    HAL_Delay(50);
 
 };
 }
