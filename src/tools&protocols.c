@@ -1,7 +1,7 @@
 #include "tools&protocols.h" // Подключаем свой заголовочник
 
 // Реальный физический код функций пишется ТОЛЬКО ТУТ
-static inline void itoa_fast(int32_t num, char* str) {
+inline void itoa_fast(int32_t num, char* str) {
     char buf[12]; 
     int i = 0;
     int is_negative = 0;

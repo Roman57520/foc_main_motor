@@ -6,6 +6,8 @@
 #include "INIT.h"
 extern int16_t sin_lut[1024];
 extern uint16_t raw_adc[10]; 
+// В файле stm32f4xx_it.c связываем железо с HAL обработчиками
+extern SPI_HandleTypeDef hspi1;
 
 
 void SysTick_Handler(void) {HAL_IncTick();}
@@ -58,6 +60,96 @@ void MX_TIM1_Init(void) {
     HAL_NVIC_SetPriority(TIM1_UP_TIM10_IRQn, 0, 0);
     HAL_NVIC_EnableIRQ(TIM1_UP_TIM10_IRQn);
 }
+
+
+
+
+void MX_SPI1_DMA_Ultra_Init(void) {
+    // 1. АППАРАТНОЕ ВКЛЮЧЕНИЕ ТАКТИРОВАНИЯ (Clock Enable)
+    __HAL_RCC_DMA2_CLK_ENABLE();   // DMA2 управляет быстрыми периферийными модулями
+    __HAL_RCC_SPI1_CLK_ENABLE();   // SPI1 сидит на быстрой шине APB2 (84 МГц)
+    __HAL_RCC_GPIOA_CLK_ENABLE();  // Порт А для линий SPI и Chip Select
+
+    // 2. НАСТРОЙКА ГЕОМЕТРИИ ПИНОВ (GPIO Init)
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    
+    // Пины PA5 (SCK), PA6 (MISO), PA7 (MOSI) переводим в режим альтернативной функции SPI1
+    GPIO_InitStruct.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
+    GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;          // Альтернативная функция, Push-Pull output
+    GPIO_InitStruct.Pull = GPIO_NOPULL;             // Без внутренней подтяжки (MT6835 держит линии сам)
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;// Максимальная крутизна фронтов для частот > 10 МГц
+    GPIO_InitStruct.Alternate = GPIO_AF5_SPI1;       // Жестко привязываем к аппаратному блоку SPI1
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+
+    // Пин PA4 настраиваем как обычный цифровой Выход для ручного управления CSN (Chip Select)
+    GPIO_InitStruct.Pin = GPIO_PIN_4;
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    
+    // Исходное состояние: CSN = 1 (Линия деактивирована, датчик молчит)
+    HAL_GPIO_WritePin(GPIOA, GPIO_PIN_4, GPIO_PIN_SET);
+
+    // 3. КОНФИГУРАЦИЯ ПОТОКА ПРИЕМА DMA (SPI1_RX)
+    // По даташиту STM32F405, SPI1_RX жестко привязан к DMA2, Stream 2, Channel 3
+    hdma_spi1_rx.Instance = DMA2_Stream2;
+    hdma_spi1_rx.Init.Channel = DMA_CHANNEL_3;
+    hdma_spi1_rx.Init.Direction = DMA_PERIPH_TO_MEMORY;      // Из регистра SPI в ОЗУ
+    hdma_spi1_rx.Init.PeriphInc = DMA_PINC_DISABLE;          // Адрес SPI не меняется (ножка одна)
+    hdma_spi1_rx.Init.MemInc = DMA_MINC_ENABLE;              // Адрес ОЗУ сдвигается на +1 байт на каждый шаг
+    hdma_spi1_rx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;// Пересылка строго по 1 байту
+    hdma_spi1_rx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
+    hdma_spi1_rx.Init.Mode = DMA_NORMAL;                     // Однократный режим (запуск вручную в такте)
+    hdma_spi1_rx.Init.Priority = DMA_PRIORITY_VERY_HIGH;     // Максимальный приоритет шины для FOC
+    hdma_spi1_rx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    HAL_DMA_Init(&hdma_spi1_rx);
+
+    // Связываем аппаратный поток DMA с логической структурой SPI
+    __HAL_LINKDMA(&hspi1, hdmarx, hdma_spi1_rx);
+
+    // 4. КОНФИГУРАЦИЯ ПОТОКА ПЕРЕДАЧИ DMA (SPI1_TX)
+    // По даташиту STM32F405, SPI1_TX жестко привязан к DMA2, Stream 3, Channel 3
+    hdma_spi1_tx.Instance = DMA2_Stream3;
+    hdma_spi1_tx.Init.Channel = DMA_CHANNEL_3;
+    hdma_spi1_tx.Init.Direction = DMA_MEMORY_TO_PERIPH;      // Из ОЗУ в регистр SPI
+    hdma_spi1_tx.Init.PeriphInc = DMA_PINC_DISABLE;
+    hdma_spi1_tx.Init.MemInc = DMA_MINC_ENABLE;
+    hdma_spi1_tx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_spi1_tx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
+    hdma_spi1_tx.Init.Mode = DMA_NORMAL;
+    hdma_spi1_tx.Init.Priority = DMA_PRIORITY_VERY_HIGH;
+    hdma_spi1_tx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+    HAL_DMA_Init(&hdma_spi1_tx);
+
+    __HAL_LINKDMA(&hspi1, hdmatx, hdma_spi1_tx);
+
+    // 5. НАСТРОЙКА ФИЗИЧЕСКОГО УРОВНЯ ШИНЫ SPI1
+    hspi1.Instance = SPI1;
+    hspi1.Init.Mode = SPI_MODE_MASTER;               // STM32 сам генерирует такты для датчика
+    hspi1.Init.Direction = SPI_DIRECTION_2LINES;      // Полнодуплексный режим (чтение и запись одновременно)
+    hspi1.Init.DataSize = SPI_DATASIZE_8BIT;          // Шлем пакеты байтами
+    hspi1.Init.CLKPolarity = SPI_POLARITY_HIGH;       // CPOL = 1 (в покое тактовая линия в "1")
+    hspi1.Init.CLKPhase = SPI_PHASE_2EDGE;            // CPHA = 1 (выборка данных по второму фронту)
+    hspi1.Init.NSS = SPI_NSS_SOFT;                    // Программный контроль CSN (управляем пином PA4 вручную)
+    
+    // Вычисляем скорость: шина APB2 работает на 84 МГц. 
+    // Делитель /8 (SPI_BAUDRATEPRESCALER_8) дает частоту шины SPI ровно 10.5 МГц.
+    // На этой частоте 3 байта пролетают по проводам за 2.2 микросекунды — идеальный баланс скорости и стабильности.
+    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_16; 
+    
+    hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;           // MT6835 требует передачу начиная со старшего бита
+    hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+    hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+    HAL_SPI_Init(&hspi1);
+    // Допиши это в самый конец функции MX_SPI1_DMA_HAL_Init() перед вызовом HAL_SPI_Init
+
+
+}
+
+
+
+
 
 void MX_ADC1_Init(void) {
     __HAL_RCC_ADC1_CLK_ENABLE();
@@ -160,26 +252,28 @@ void MX_MOTOR_INIT(void) {
 void setup(void) {
         HAL_Init();
     SystemClock_Config();
-    MX_DMA_Init(); 
+//    MX_DMA_Init(); 
     MX_GPIO_Init();
-    MX_ADC1_Init();
+//    MX_ADC1_Init();
     // Генерируем таблицу синуса
-    MX_MOTOR_INIT();
+//    MX_MOTOR_INIT();
     for (int i = 0; i < 1024; i++) {
         sin_lut[i] = (int16_t)(sinf((float)i * 2.0f * 3.14159265f / 1024.0f) * 32767.0f);
     }
     
     MX_TIM1_Init();
-    MX_TIM4_PI_Init();
+//    MX_TIM4_PI_Init();
     MX_I2C1_Init();
     ssd1306_Init();
     ssd1306_SetCursor(22,20);
     ssd1306_WriteString("READY", Font_16x26, White);
 
     ssd1306_UpdateScreen();
+MX_SPI1_DMA_Ultra_Init();
 
        // Включаем драйвер MS8313 (PA12 = nRESET/nSLEEP, PA15 = EN)    
 
 
 }
 
+ 

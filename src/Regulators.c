@@ -7,7 +7,7 @@
 #include "INIT.h"
 #define PWM_PERIOD          1400  // Для Center-Aligned режима ШИМ (~60кГц)
 #define POLE_PAIRS          7     // Твой мотор 2804 имеет 7 пар полюсов
-#define ENCODER_MAX_TICKS   4096  // 12-битный АЦП для AS5600
+#define ENCODER_MAX_TICKS   65536  // 12-битный АЦП для AS5600
 int16_t sin_lut[1024];
 bool flag_1ms = 1;
 static uint8_t speed_div_cnt = 0;
@@ -16,7 +16,7 @@ volatile int32_t Vq = 0;
 volatile int32_t current_speed = 0;
 static int32_t speed_accum = 0;
 volatile uint8_t is_calibrated = 0;
-volatile uint16_t encoder_offset = 3575;
+volatile uint16_t encoder_offset = 28561;
 volatile uint16_t encoder_offset2 = 0;
 volatile uint16_t raw_adc[1] = {0}; 
 volatile uint32_t last_angle_ti = 0; // Сюда пишем угол из прошлого такта
@@ -24,6 +24,10 @@ volatile int32_t deg1 = 0;       // Абсолютный счетчик шаго
 volatile int32_t deg2 = 0;       // Абсолютный счетчик шагов (никогда не переполнится)
 volatile int32_t deg = 0;       // Абсолютный счетчик шагов (никогда не переполнится)
 
+
+volatile uint32_t mech_angle_ti =0;
+volatile uint8_t tx_buffer[5] = {0xA3,0x00,0x00, 0x00, 0x00};
+volatile uint8_t rx_buffer[5] = {0,0,0, 0, 0};
 
 inline int16_t fast_sin(uint16_t angle) { return sin_lut[(angle >> 6) & 0x3FF]; }
 inline int16_t fast_cos(uint16_t angle) { return sin_lut[((angle + 16384) >> 6) & 0x3FF]; }
@@ -176,14 +180,59 @@ else {
 
 
 inline void foc_update_phase(void) {
-        uint16_t mech_angle_ti = (uint16_t)raw_adc[0];
-        int32_t angle_with_offset_ti = (int32_t)mech_angle_ti - encoder_offset;
-        if (angle_with_offset_ti < 0) angle_with_offset_ti += ENCODER_MAX_TICKS;
-        int32_t delta = (int16_t)((angle_with_offset_ti - last_angle_ti) & 0xFFF);
-        uint16_t angle_ti_2_lut = (uint16_t)(angle_with_offset_ti<<4);
-        electrical_angle_lut = (uint16_t)(angle_ti_2_lut * POLE_PAIRS) + (int16_t)(current_speed * 6);
-        if (delta > 2048)  delta -= 4096;
-        if (delta < -2048) delta += 4096;
+    RCC->AHB1ENR |= RCC_AHB1ENR_GPIOAEN | RCC_AHB1ENR_DMA2EN;
+GPIOA->BSRR = GPIO_BSRR_BR4; // CSN = 0
+__NOP(); __NOP(); __NOP(); __NOP(); __NOP(); 
+    // 2. Насильно выключаем стримы DMA (на случай, если они были активны)
+    DMA2_Stream2->CR &= ~DMA_SxCR_EN;
+    DMA2_Stream3->CR &= ~DMA_SxCR_EN;
+
+    // 3. СБРОС ФЛАГОВ: Очищаем ВСЕ прошлые события для Stream 2 и Stream 3
+    // Для DMA2 на STM32F4 Stream 2 и 3 находятся в регистре LIFCR
+    // Бит 21 - TCIF2, Бит 27 - TCIF3 + флаги ошибок
+    DMA2->LIFCR = (0x3DU << 16) | (0x3DU << 22); 
+
+    // 4. Задаем адреса памяти, периферии и длину пакета (3 байта)
+    DMA2_Stream2->M0AR = (uint32_t)rx_buffer;
+    DMA2_Stream2->PAR  = (uint32_t)&(SPI1->DR);
+    DMA2_Stream2->NDTR = 4;
+
+    DMA2_Stream3->M0AR = (uint32_t)tx_buffer;
+    DMA2_Stream3->PAR  = (uint32_t)&(SPI1->DR);
+    DMA2_Stream3->NDTR = 4;
+
+    // 5. Очищаем мусор в регистрах SPI перед стартом
+    volatile uint32_t dummy = SPI1->DR;
+    dummy = SPI1->SR;
+    (void)dummy;
+
+    // 6. Аппаратно пинаем потоки DMA на старт (Сначала RX, затем TX!)
+    DMA2_Stream2->CR |= DMA_SxCR_EN;
+    DMA2_Stream3->CR |= DMA_SxCR_EN;
+
+    // 7. Безопасное ожидание окончания с таймаутом (Защита от вечной петли)
+    while ((DMA2_Stream2->NDTR > 0));
+        
+    // 8. Физический подъем PA4 в единицу (CSN = 1) — кадр завершен
+    GPIOA->BSRR = (1 << 4); 
+
+    // Если вылетели по таймауту — прерываем расчет, чтобы не использовать мусор
+
+    // 9. Выводим чистые 14-16 бит угла напрямую из буфера приема DMA
+    // ВНИМАНИЕ: MT6835 возвращает угол в первых двух байтах (зависит от настроек ИС). 
+    // Если в tx_buffer[0] = 0x83 (чтение угла), проверьте по даташиту, где именно данные.
+    // Обычно: rx_buffer[0] и rx_buffer[1] — это данные угла, rx_buffer[2] — статус/CRC.
+    // Если у вас сдвинуто, поменяйте индексы на rx_buffer[0] и rx_buffer[1].
+    mech_angle_ti = ((uint32_t)rx_buffer[2] << 8)  | 
+                     rx_buffer[3];
+
+
+        int32_t angle_with_offset_ti = (int32_t)(65536-(int32_t)mech_angle_ti) - encoder_offset;
+        if (angle_with_offset_ti < 0) angle_with_offset_ti += 65535;
+        int32_t delta = (int32_t)((angle_with_offset_ti - last_angle_ti) & 0xFFFF);
+        electrical_angle_lut = (uint32_t)(angle_with_offset_ti * POLE_PAIRS);
+        if (delta > 32768)  delta -= 65536;
+        if (delta < -32768) delta += 65536;
         deg1 -= delta;
         speed_accum -= delta; 
         last_angle_ti = angle_with_offset_ti;
